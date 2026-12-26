@@ -85,13 +85,18 @@ fn view(app: State<App>, known: Vec<String>) -> Result<Value, String> {
 }
 
 #[tauri::command(async)]
-fn op(app: AppHandle, name: String, args: Value) -> Result<Value, String> {
-    let r = app.state::<App>().doc.lock().unwrap().apply(&name, &args)?;
+fn op(app: AppHandle, name: String, args: Value, step: Option<u64>) -> Result<Value, String> {
+    let r = {
+        let state = app.state::<App>();
+        let mut doc = state.doc.lock().unwrap();
+        doc.step = step;
+        doc.apply(&name, &args)?
+    };
     changed(&app, "user");
     Ok(r)
 }
 
-fn add_mesh_object(app: &AppHandle, name: String, mut mesh: Mesh) -> Result<Value, String> {
+fn add_mesh_object(app: &AppHandle, name: String, mut mesh: Mesh, step: Option<u64>) -> Result<Value, String> {
     let (lo, hi) = mesh.bounds();
     // Put new imports in the middle of the plate, standing on it.
     let shift = [-(lo[0] + hi[0]) / 2.0, -(lo[1] + hi[1]) / 2.0, -lo[2]];
@@ -103,6 +108,7 @@ fn add_mesh_object(app: &AppHandle, name: String, mut mesh: Mesh) -> Result<Valu
         next.next_id += 1;
         let id = next.next_id;
         next.objects.push(scene::from_mesh(id, name, "#4f8a8b".into(), mesh));
+        doc.step = step;
         doc.apply("load", &json!({ "scene": next }))?;
         id
     };
@@ -111,7 +117,7 @@ fn add_mesh_object(app: &AppHandle, name: String, mut mesh: Mesh) -> Result<Valu
 }
 
 #[tauri::command(async)]
-fn import_model(app: AppHandle, path: String) -> Result<Value, String> {
+fn import_model(app: AppHandle, path: String, step: Option<u64>) -> Result<Value, String> {
     let p = Path::new(&path);
     let mut data = vec![];
     std::fs::File::open(p).map_err(err)?.take(MAX_IMPORT + 1).read_to_end(&mut data).map_err(err)?;
@@ -125,25 +131,25 @@ fn import_model(app: AppHandle, path: String) -> Result<Value, String> {
         _ => return Err("only STL and 3MF can be imported".into()),
     };
     let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("import").to_string();
-    add_mesh_object(&app, name, mesh)
+    add_mesh_object(&app, name, mesh, step)
 }
 
 /// Triangle soup from the UI (text shapes).
 #[tauri::command(async)]
-fn add_mesh(app: AppHandle, name: String, soup: Vec<f64>) -> Result<Value, String> {
+fn add_mesh(app: AppHandle, name: String, soup: Vec<f64>, step: Option<u64>) -> Result<Value, String> {
     let mut m = Mesh { v: soup.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(), t: vec![] };
     m.t = (0..m.v.len() as u32 / 3).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
     let m = m.weld();
     if m.is_empty() {
         return Err("empty shape".into());
     }
-    add_mesh_object(&app, name, m)
+    add_mesh_object(&app, name, m, step)
 }
 
 /// The classic test boat (3DBenchy, public domain).
 #[tauri::command(async)]
-fn add_benchy(app: AppHandle) -> Result<Value, String> {
-    add_mesh_object(&app, "3DBenchy".into(), io::from_stl(include_bytes!("../assets/3DBenchy.stl"))?)
+fn add_benchy(app: AppHandle, step: Option<u64>) -> Result<Value, String> {
+    add_mesh_object(&app, "3DBenchy".into(), io::from_stl(include_bytes!("../assets/3DBenchy.stl"))?, step)
 }
 
 fn write_model(app: &App, path: &Path) -> Result<(), String> {

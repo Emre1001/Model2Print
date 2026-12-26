@@ -13,7 +13,7 @@
   'use strict';
   var EASE_OUT = 'cubic-bezier(0.16, 1, 0.3, 1)', EASE_IN = 'cubic-bezier(0.7, 0, 0.84, 0)';
   var SPRING = getComputedStyle(document.documentElement).getPropertyValue('--spring').trim() || 'cubic-bezier(0.34, 1.35, 0.64, 1)';
-  var FRAME = 1000 / 60, reduce = matchMedia('(prefers-reduced-motion: reduce)'), live = 0, uid = 0, svg = null;
+  var FRAME = 1000 / 60, query = matchMedia('(prefers-reduced-motion: reduce)'), reduce = { get matches() { return query.matches || document.documentElement.classList.contains('calm'); } }, live = 0, uid = 0, svg = null;
 
   function dir(name, d) {            // direction the element starts from -> [x, y] offset in px; logical start/end follow dir=rtl
     var rtl = document.documentElement.dir === 'rtl', s = rtl ? 1 : -1;

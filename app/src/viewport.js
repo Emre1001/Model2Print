@@ -7,7 +7,8 @@ import { createDimensions } from './dimensions.js';
 
 const ease = k => 1 - (1 - k) ** 3;
 const back = k => 1 + 2.4 * (k - 1) ** 3 + 1.4 * (k - 1) ** 2;
-const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+const motionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+const reduce = { get matches() { return motionQuery.matches || document.documentElement.classList.contains('calm'); } };
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 export function createViewport(el, { onSelect, onTransform, onMeasure, onDimension, dimensionNames, onFace }) {
@@ -312,8 +313,8 @@ export function createViewport(el, { onSelect, onTransform, onMeasure, onDimensi
     e.preventDefault();
     const mode = localStorage.getItem('input') || 'auto';
     const pad = mode === 'touchpad' || (mode === 'auto' && e.deltaMode === 0 && (e.deltaX !== 0 || Math.abs(e.deltaY) < 50));
-    if (e.ctrlKey) return zoom(Math.exp(e.deltaY * 0.01));
-    if (!pad) return zoom(Math.exp(e.deltaY * 0.0012));
+    if (e.ctrlKey) return zoom(Math.exp(e.deltaY * 0.01)); // pinch keeps its direction
+    if (!pad) return zoom(Math.exp(e.deltaY * (localStorage.getItem('zoomdir') === '1' ? -0.0012 : 0.0012)));
     const offset = camera.position.clone().sub(orbit.target);
     if (e.shiftKey) {
       const scale = offset.length() * 0.0012;
@@ -369,43 +370,56 @@ export function createViewport(el, { onSelect, onTransform, onMeasure, onDimensi
     orbit.update();
     camera.updateMatrixWorld();
     const single = selected.length === 1 && !facePick && !measuring && !exploded && !paths.children.length && innerWidth > 760;
-    dimensions.update(single ? objects.get(selected[0]) : null, dimensionNames());
+    dimensions.update(single && localStorage.getItem('dims') !== 'off' ? objects.get(selected[0]) : null, dimensionNames());
     renderer.render(scene, camera);
   });
 
-  // Slicer toolpaths
+  // Sliced preview: every line is a solid strand, matte, in the colour of its filament.
   const paths = new THREE.Group();
   scene.add(paths);
-  const KIND = ['#4fd1c5', '#f2b84b', '#8b7cf6', '#e5484d', '#93a1ad'];
-  function toolpaths(sliced) {
-    paths.children.forEach(c => { c.geometry.dispose(); c.material.dispose(); });
+  const KIND = ['#f08a3c', '#d9534f', '#a65a2e', '#3f9b6e', '#3f86b8'];
+  // A six sided strand, one unit long along X, with a flat top.
+  const strand = new THREE.CylinderGeometry(0.5, 0.5, 1, 6, 1, true).rotateZ(-Math.PI / 2).rotateX(Math.PI / 6);
+  const matte = new THREE.MeshLambertMaterial({ flatShading: true });
+  function toolpaths(sliced, byType) {
+    paths.children.forEach(c => c.dispose());
     paths.clear();
     const on = !!sliced;
     for (const m of objects.values()) m.visible = !on && !m.userData.data.hidden;
     if (on) gizmo.detach(); else select(selected);
     if (!on) return;
+    const filament = sliced.material.colors.map(c => new THREE.Color(c.color));
+    const types = KIND.map(c => new THREE.Color(c));
+    const width = sliced.width, height = sliced.layer;
+    const at = new THREE.Vector3(), turn = new THREE.Quaternion(), size = new THREE.Vector3();
+    const matrix = new THREE.Matrix4(), up = new THREE.Vector3(0, 0, 1), tone = new THREE.Color();
     sliced.layers.forEach((layer, i) => {
-      const pos = [], col = [];
-      for (const [kind, line] of layer) {
-        const c = new THREE.Color(KIND[kind]);
+      const count = layer.reduce((n, [, , line]) => n + line.length - 1, 0);
+      const mesh = new THREE.InstancedMesh(strand, matte, count);
+      let n = 0;
+      const z = (i + 0.5) * height;
+      for (const [kind, colour, line] of layer) {
+        tone.copy(byType ? types[kind] : filament[colour] || filament[0]);
+        // Outer walls a touch lighter than what lies inside, so the build-up stays readable.
+        if (!byType && kind) tone.multiplyScalar(kind === 2 ? 0.72 : 0.86);
         for (let k = 1; k < line.length; k++) {
-          for (const p of [line[k - 1], line[k]]) {
-            pos.push(p[0] - bed[0] / 2, p[1] - bed[1] / 2, (i + 1) * sliced.layer);
-            col.push(c.r, c.g, c.b);
-          }
+          const [ax, ay] = line[k - 1], [bx, by] = line[k];
+          const length = Math.hypot(bx - ax, by - ay);
+          at.set((ax + bx - bed[0]) / 2, (ay + by - bed[1]) / 2, z);
+          turn.setFromAxisAngle(up, Math.atan2(by - ay, bx - ax));
+          size.set(length + width * 0.4, width, height * 1.12);
+          mesh.setMatrixAt(n, matrix.compose(at, turn, size));
+          mesh.setColorAt(n++, tone);
         }
       }
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-      paths.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true })));
+      paths.add(mesh);
     });
   }
 
   theme();
   return {
     sync, select, theme, toolpaths, frame,
-    showLayers(n) { paths.children.forEach((c, i) => { c.visible = i < n; c.material.opacity = 1; }); },
+    showLayers(n) { paths.children.forEach((c, i) => { c.visible = i < n; }); },
     setBed(b) { bed = b; buildPlate(); },
     setMode(mode) { gizmo.setMode(mode); },
     setSnap(mm) { gizmo.setTranslationSnap(mm || null); gizmo.setRotationSnap(mm ? Math.PI / 12 : null); },

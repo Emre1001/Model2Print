@@ -104,7 +104,8 @@ mod tests {
         d.apply("add", &json!({ "shape": "box", "size": [40, 40, 3], "position": [0, 0, 21.5] })).unwrap();
         let (normal, tree) = (with(&d, "normal"), with(&d, "tree"));
         assert!(normal > 0.5, "normal {normal}");
-        assert!(tree > 0.2, "tree {tree}");
+        assert!(tree > 0.1, "tree {tree}");
+        assert!(tree < normal * 0.3, "tree {tree} should be far below normal {normal}");
     }
 
     #[test]
@@ -204,5 +205,29 @@ mod tests {
                 assert!((hi[axis] - lo[axis] - size).abs() < 0.02, "{shape} axis {axis}: {}", hi[axis] - lo[axis]);
             }
         }
+    }
+
+    #[test]
+    fn one_step_is_undone_at_once() {
+        let mut d = Doc::default();
+        let act = |d: &mut Doc, step: Option<u64>, op: &str, args: serde_json::Value| {
+            d.step = step;
+            d.apply(op, &args).unwrap();
+        };
+        act(&mut d, Some(1), "add", json!({ "shape": "box", "size": [10, 10, 10] }));
+        act(&mut d, Some(2), "add", json!({ "shape": "box", "size": [10, 10, 10] }));
+        act(&mut d, Some(2), "update", json!({ "id": 2, "position": [20, 0, 5] }));
+        act(&mut d, None, "add", json!({ "shape": "box", "size": [5, 5, 5] }));
+        act(&mut d, None, "add", json!({ "shape": "box", "size": [5, 5, 5] }));
+        let mut counts = vec![];
+        for _ in 0..4 {
+            act(&mut d, None, "undo", json!({}));
+            counts.push(d.scene.objects.len());
+        }
+        assert_eq!(counts, [3, 2, 1, 0]);
+        act(&mut d, None, "redo", json!({}));
+        act(&mut d, None, "redo", json!({}));
+        assert_eq!(d.scene.objects.len(), 2);
+        assert_eq!(d.scene.objects[1].position[0], 20.0);
     }
 }

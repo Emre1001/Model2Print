@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { getVersion } from '@tauri-apps/api/app';
 import { createElement, icons } from 'lucide';
 import { TTFLoader } from 'three/examples/jsm/loaders/TTFLoader.js';
 import { Font } from 'three/examples/jsm/loaders/FontLoader.js';
@@ -47,6 +48,7 @@ let tab = 'design';
 let level = store.get('level', 'beginner');
 let tool = 'translate';
 let sliced = null;
+let byType = false;
 let clipboard = [];
 let faceTool = null; // 'drill' or 'layflat'
 const drill = store.get('drill', { diameter: 5, depth: 0, head: false });
@@ -70,7 +72,10 @@ function toast(text, error) {
   setTimeout(() => Motion.exit(el, { to: 'end', remove: true }), error ? 6000 : 2600);
 }
 const call = (cmd, args) => invoke(cmd, args).catch(e => { toast(String(e), true); throw e; });
-const op = (name, args = {}) => call('op', { name, args });
+// Everything one click or key press does is undone in one go.
+let gesture = Date.now();
+for (const type of ['pointerup', 'keydown']) addEventListener(type, () => gesture++, true);
+const op = (name, args = {}) => call('op', { name, args, step: gesture });
 
 /** A small form in a dialog. Resolves with the values, or null when cancelled. */
 function ask(title, fields, ok = t('ok')) {
@@ -98,7 +103,7 @@ function applyTheme(pref, origin) {
   const theme = pref === 'dark' || (pref === 'system' && dark.matches) ? 'dark' : 'light';
   localStorage.setItem('theme', pref);
   const set = () => { root.dataset.theme = theme; view?.theme(); };
-  if (root.dataset.theme === theme || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.startViewTransition) return set();
+  if (root.dataset.theme === theme || root.classList.contains('calm') || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.startViewTransition) return set();
   root.classList.add('theme-switching');
   if (origin) root.classList.add('theme-reveal');
   const tr = document.startViewTransition(set);
@@ -223,18 +228,32 @@ function useFace(face) {
   return after(op('update', { id: o.id, drills: [...o.drills, { at, dir, diameter: drill.diameter, depth: drill.depth, ...head }] }));
 }
 
+// ---------------------------------------------------------------- free space
+/** Moves freshly added parts next to the others if they would overlap. */
+async function settle(ids) {
+  const mine = objects.filter(o => ids.includes(o.id));
+  const others = objects.filter(o => !ids.includes(o.id) && !o.hidden);
+  if (!others.length || mine.every(o => o.hole)) return;
+  const box = list => [0, 1].map(i => [Math.min(...list.map(o => o.position[i] - o.size[i] / 2)), Math.max(...list.map(o => o.position[i] + o.size[i] / 2))]);
+  const m = box(mine);
+  const overlaps = others.some(o => [0, 1].every(i => m[i][0] < o.position[i] + o.size[i] / 2 && m[i][1] > o.position[i] - o.size[i] / 2));
+  if (!overlaps) return;
+  // Right, left, behind or in front of everything: whichever stays closest to the middle.
+  const all = box(others), gap = 8;
+  const moves = [[all[0][1] + gap - m[0][0], 0], [all[0][0] - gap - m[0][1], 0], [0, all[1][1] + gap - m[1][0]], [0, all[1][0] - gap - m[1][1]]];
+  const middle = i => (m[i][0] + m[i][1]) / 2;
+  const [dx, dy] = moves.sort((a, b) => Math.hypot(middle(0) + a[0], middle(1) + a[1]) - Math.hypot(middle(0) + b[0], middle(1) + b[1]))[0];
+  for (const o of mine) await op('update', { id: o.id, position: [o.position[0] + dx, o.position[1] + dy, o.position[2]] });
+  await refresh();
+}
+
 // ---------------------------------------------------------------- more tools
 async function addBenchy() {
-  const right = objects.length ? Math.max(...objects.map(o => o.position[0] + o.size[0] / 2)) : null;
-  const r = await call('add_benchy');
+  const r = await call('add_benchy', { step: gesture });
   await refresh();
-  if (right !== null) {
-    const boat = objects.find(o => o.id === r.id);
-    await op('update', { id: r.id, position: [right + boat.size[0] / 2 + 10, 0, boat.position[2]] });
-    await refresh();
-  }
+  await settle([r.id]);
   select([r.id]);
-  view.frame();
+  view.frame(null, true);
 }
 const ROUNDABLE = ['box', 'roundbox', 'cylinder', 'prism'];
 const chosen = () => selected.map(id => objects.find(o => o.id === id)).filter(Boolean);
@@ -312,11 +331,11 @@ function setTab(next) {
   if (faceTool) setFaceTool(null);
   tab = next;
   $$('nav [data-tab]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === tab));
-  indicator($('nav'));
+  indicator($('header nav'));
   const full = ['printers', 'library', 'settings'].includes(tab);
   $('.page').hidden = !full;
   if (tab !== 'slice') view.toolpaths(null);
-  else if (sliced) view.toolpaths(sliced);
+  else if (sliced) view.toolpaths(sliced, byType);
   readout(null);
   renderAll();
   const targets = full ? [$('.page .inner')] : [$('aside.left'), $('aside.right')];
@@ -491,6 +510,8 @@ function renderResult() {
         <p class="muted" style="margin-top:8px">${m.total.metres.toFixed(1)} m ${t('filament')} · ${t('changes')}: ${m.changes}${m.recycled_grams > 0.05 ? ` · ${t('recycled')}: ${m.recycled_grams.toFixed(1)} g` : ''}</p></div>
       ${m.colors.length > 1 ? `<div class="card"><h2>${t('perColor')}</h2>${m.colors.map(c => `<div class="row"><i class="dot" data-color="${esc(c.color)}"></i><span>${c.grams.toFixed(1)} g</span></div>`).join('')}</div>` : ''}
       <div class="card">${t('cost')}: <b>${cost.toFixed(2)} €</b><br><span style="color:var(${m.total.grams > slicer.spool ? '--danger' : '--success'})">${t(m.total.grams > slicer.spool ? 'spoolLow' : 'spoolOk')}</span></div>
+      <div class="seg" role="tablist"><div class="indicator"></div>${[['0', 'viewFilament'], ['1', 'viewType']].map(([v, l]) => `<button role="tab" data-act="preview" data-value="${v}" aria-selected="${byType === (v === '1')}">${t(l)}</button>`).join('')}</div>
+      ${byType ? `<div class="row legend">${['lineWall', 'lineSkin', 'lineInfill', 'lineSupport', 'lineBrim'].map((k, i) => `<span><i class="dot kind${i}"></i>${t(k)}</span>`).join('')}</div>` : ''}
       <label class="field"><span>${t('layerN')} <b id="layer-label">${sliced.layers.length} / ${sliced.layers.length}</b></span><input type="range" id="layers" min="1" max="${sliced.layers.length}" value="${sliced.layers.length}" /></label>
       <button class="btn wide" data-act="play">${ico('play')}${t('play')}</button>`;
   }
@@ -509,6 +530,8 @@ function renderResult() {
     ${atLeast('medium') ? `<button class="btn wide" data-act="compare" data-value="">${ico('scale')}${t('compare')}</button>` : ''}
     ${history.length ? `<h2>${t('history')}</h2>${history.map(h => `<div class="row muted"><span>${esc(h.when)}</span><span>${minutes(h.minutes)} · ${h.grams.toFixed(1)} g</span></div>`).join('')}` : ''}`);
   $$('aside.right .dot[data-color]').forEach(d => d.style.background = d.dataset.color);
+  const seg = $('aside.right .seg');
+  if (seg) indicator(seg);
 }
 
 function sliceSettings(extra = {}) {
@@ -526,8 +549,9 @@ async function runSlice() {
   if (b) { b.classList.add('busy'); b.disabled = true; html(b, `${ico('loader-circle')}${t('slicing')}`); }
   try {
     sliced = await call('slice_scene', { settings: sliceSettings() });
+    sliced.width = +slicer.line;
     store.set('history', [{ when: new Date().toLocaleString(language(), { dateStyle: 'short', timeStyle: 'short' }), minutes: sliced.minutes, grams: sliced.material.total.grams }, ...store.get('history', [])].slice(0, 6));
-    view.toolpaths(sliced);
+    view.toolpaths(sliced, byType);
     view.frame();
     renderResult();
     $$('aside.right .card').forEach((c, i) => Motion.enter(c, { delay: i * 50 }));
@@ -808,17 +832,72 @@ async function openHit(index) {
 }
 
 // ---------------------------------------------------------------- settings
+const SECTIONS = [['look', 'palette'], ['control', 'mouse-pointer-2'], ['work', 'drafting-compass'], ['printing', 'printer'], ['assistant', 'sparkles'], ['about', 'info']];
+const ACCENTS = ['teal', 'blue', 'violet', 'orange', 'green', 'rose'];
+const RESET_KEYS = ['theme', 'accent', 'calm', 'dims', 'zoomdir', 'input', 'lang', 'snap', 'level', 'slicer', 'drill'];
+const SHORTCUTS = [['Ctrl+Z', 'undo'], ['Ctrl+Y', 'redo'], ['Ctrl+D', 'duplicate'], ['Ctrl+C / Ctrl+V', 'copyPaste'], ['Ctrl+A', 'selectAll'], ['Ctrl+S', 'saveProject'], ['Ctrl+K', 'commands'],
+  ['G', 'tool-translate'], ['R', 'tool-rotate'], ['S', 'tool-scale'], ['F', 'fit'], ['M', 'measure'], ['B', 'drill'], ['L', 'layflat'], ['Del', 'delete'], ['← → ↑ ↓', 'nudge']];
+let section = 'look';
+
+function applyPrefs() {
+  const root = document.documentElement;
+  root.dataset.accent = localStorage.getItem('accent') || 'teal';
+  root.classList.toggle('calm', localStorage.getItem('calm') === '1');
+}
+
 async function renderSettings() {
-  const info = await call('mcp_info');
+  const [info, version] = await Promise.all([call('mcp_info'), getVersion()]);
   if (tab !== 'settings') return;
-  const seg = (name, values, current) => `<div class="seg" role="tablist"><div class="indicator"></div>${values.map(v => `<button role="tab" data-act="${name}" data-value="${v}" aria-selected="${v === current}">${t(v)}</button>`).join('')}</div>`;
-  html($('.page .inner'), `<div class="cards">
-    <div class="card"><h2>${t('appearance')}</h2>${seg('theme', ['system', 'light', 'dark'], localStorage.getItem('theme') || 'system')}
-      <h2>${t('language')}</h2><select id="lang">${[['system', t('system')], ['de', 'Deutsch'], ['en', 'English'], ['tr', 'Türkçe']].map(([v, n]) => `<option value="${v}" ${v === (localStorage.getItem('lang') || 'system') ? 'selected' : ''}>${n}</option>`).join('')}</select>
-      <h2>${t('inputDev')}</h2>${seg('input', ['auto', 'mouse', 'touchpad'], localStorage.getItem('input') || 'auto')}<p class="muted" style="margin-top:8px">${t('touchpadHint')}</p></div>
-    <div class="card"><h2>${t('claudeTitle')}</h2><p class="muted">${t('claudeHint')}</p><code>${esc(info.command.replace(/Bearer \w+/, 'Bearer ••••••••'))}</code><button class="btn primary" data-act="copy-mcp">${ico('copy')}${t('copy')}</button></div>
-  </div>`);
-  $$('.page .seg').forEach(indicator);
+  const pref = (key, fallback) => localStorage.getItem(key) || fallback;
+  const seg = (act, values, current, names) => `<div class="seg" role="tablist"><div class="indicator"></div>${values.map((v, i) => `<button role="tab" data-act="${act}" data-value="${v}" aria-selected="${v === current}">${esc(names ? names[i] : t(v))}</button>`).join('')}</div>`;
+  const row = (title, hint, control, wide) => `<div class="pref ${wide ? 'wide' : ''}"><div><h3>${title}</h3>${hint ? `<p class="muted">${hint}</p>` : ''}</div><div class="control">${control}</div></div>`;
+  const toggle = (attrs, on, label) => `<label class="switch solo"><input type="checkbox" ${attrs} ${on ? 'checked' : ''} aria-label="${label}" /></label>`;
+  const select = (attrs, values, names, current, label) => `<select ${attrs} aria-label="${label}">${values.map((v, i) => `<option value="${esc(v)}" ${String(v) === String(current) ? 'selected' : ''}>${esc(names[i])}</option>`).join('')}</select>`;
+  const number = (key, label) => `<input type="number" min="0" step="any" data-set="${key}" value="${slicer[key]}" aria-label="${label}" />`;
+  const pages = {
+    look: () => [
+      row(t('appearance'), '', seg('theme', ['system', 'light', 'dark'], pref('theme', 'system')), true),
+      row(t('accent'), '', `<div class="swatches">${ACCENTS.map(a => `<button class="swatch s-${a}" data-act="accent" data-value="${a}" aria-pressed="${a === pref('accent', 'teal')}" aria-label="${t('c_' + a)}" title="${t('c_' + a)}">${ico('check')}</button>`).join('')}</div>`, true),
+      row(t('language'), '', seg('lang', ['system', 'de', 'en', 'tr'], pref('lang', 'system'), [t('system'), 'Deutsch', 'English', 'Türkçe']), true),
+      row(t('calm'), t('calmHint'), toggle('data-pref="calm"', pref('calm', '') === '1', t('calm'))),
+    ],
+    control: () => [
+      row(t('inputDev'), t('touchpadHint'), seg('input', ['auto', 'mouse', 'touchpad'], pref('input', 'auto')), true),
+      row(t('zoomInvert'), t('zoomInvertHint'), toggle('data-pref="zoomdir"', pref('zoomdir', '') === '1', t('zoomInvert'))),
+      row(t('shortcuts'), '', `<dl class="keys">${SHORTCUTS.map(([k, n]) => `<div><dt><kbd>${k}</kbd></dt><dd>${t(n).replace(/\s*\((Strg\+K|Ctrl\+K|[A-Z])\)$/, '')}</dd></div>`).join('')}</dl>`, true),
+    ],
+    work: () => [
+      row(t('levelTitle'), t('lv_' + level + '_hint'), seg('level', ['beginner', 'medium', 'pro'], level, ['beginner', 'medium', 'pro'].map(l => t('lv_' + l))), true),
+      row(t('snap'), t('snapHint'), select('data-pref="snap"', [0, 0.1, 0.5, 1, 5], [t('off'), '0,1 mm', '0,5 mm', '1 mm', '5 mm'], store.get('snap', 1), t('snap'))),
+      row(t('dimsShow'), t('dimsHint'), toggle('data-pref="dims"', pref('dims', '') !== 'off', t('dimsShow'))),
+    ],
+    printing: () => [
+      row(t('printer'), t('printerHint'), select('data-set="profile"', Object.keys(PROFILES), Object.keys(PROFILES), slicer.profile, t('printer'))),
+      row(t('filament'), '', select('data-set="filament"', Object.keys(MATERIALS), Object.keys(MATERIALS), slicer.filament, t('filament'))),
+      row(t('price'), '', number('price', t('price'))),
+      row(t('spool'), t('spoolHint'), number('spool', t('spool'))),
+      row(t('quiet'), t('quietHint'), toggle('data-set="quiet"', slicer.quiet, t('quiet'))),
+    ],
+    assistant: () => [
+      row(t('claudeTitle'), t('claudeHint'), `<code>${esc(info.command.replace(/Bearer \w+/, 'Bearer ••••••••'))}</code><button class="btn primary" data-act="copy-mcp">${ico('copy')}${t('copy')}</button>`, true),
+    ],
+    about: () => [
+      row('Model2Print', `${t('version')} ${esc(version)}`, `<button class="btn" data-act="releases">${ico('external-link')}${t('releases')}</button>`),
+      row(t('reset'), t('resetHint'), `<button class="btn danger" data-act="reset-prefs">${ico('rotate-ccw')}${t('reset')}</button>`),
+    ],
+  };
+  const inner = $('.page .inner');
+  if (!$('.settings', inner)) {
+    html(inner, `<div class="settings"><nav class="sections" role="tablist" aria-label="${t('settings')}"></nav><div class="prefs"></div></div>`);
+  }
+  html($('.sections', inner), SECTIONS.map(([id, icon]) => `<button role="tab" data-act="section" data-value="${id}" aria-selected="${id === section}" title="${t('s_' + id)}">${ico(icon)}<span>${t('s_' + id)}</span></button>`).join(''));
+  html($('.prefs', inner), `<h1>${t('s_' + section)}</h1>${pages[section]().join('')}`);
+  $$('.prefs .seg', inner).forEach(indicator);
+}
+
+function openSection(next) {
+  section = next;
+  renderSettings().then(() => Motion.stagger($$('.prefs > *'), el => Motion.enter(el, { distance: 10 })));
 }
 
 // ---------------------------------------------------------------- actions
@@ -863,9 +942,10 @@ function claudeActive() {
 }
 
 async function importPath(path) {
-  const r = await call('import_model', { path });
+  const r = await call('import_model', { path, step: gesture });
   setTab('design');
   await refresh();
+  await settle([r.id]);
   select([r.id]);
   view.frame();
 }
@@ -882,6 +962,7 @@ async function addShape(shape) {
   if (shape === 'text') return addText();
   const r = await op('add', { shape, ...DEFAULTS[shape], name: `${t(shape)} ${objects.filter(o => o.shape === shape).length + 1}`, color: COLORS[objects.length % COLORS.length] });
   await refresh();
+  await settle([r.id]);
   select([r.id]);
 }
 
@@ -899,8 +980,9 @@ async function textSoup(text, height, depth) {
 async function addText() {
   const v = await ask(t('text'), [{ key: 'text', label: t('textValue'), value: 'Model2Print' }, { key: 'height', label: t('textHeight'), value: 10, type: 'number', min: 1 }, { key: 'depth', label: t('depth'), value: 3, type: 'number', min: 0.2 }], t('add'));
   if (!v?.text.trim()) return;
-  const r = await call('add_mesh', { name: v.text, soup: await textSoup(v.text, +v.height, +v.depth) });
+  const r = await call('add_mesh', { name: v.text, soup: await textSoup(v.text, +v.height, +v.depth), step: gesture });
   await refresh();
+  await settle([r.id]);
   select([r.id]);
   view.frame();
 }
@@ -915,7 +997,7 @@ async function nameTags() {
     const [w, h] = [Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
     const y = i * 22;
     await op('add', { shape: 'roundbox', size: [w + 14, 18, 3], radius: 4, position: [0, y, 1.5], name, group: 900 + i });
-    const r = await call('add_mesh', { name: `${name} ${t('text')}`, soup });
+    const r = await call('add_mesh', { name: `${name} ${t('text')}`, soup, step: gesture });
     await op('update', { id: r.id, position: [0, y, 3.8], color: '#f2f2f2' });
     void h;
   }
@@ -935,8 +1017,10 @@ async function addHardware(kind) {
 
 async function addTemplate(name) {
   const group = Math.max(0, ...objects.map(o => o.group)) + 1;
+  const before = new Set(objects.map(o => o.id));
   await TEMPLATES[name](op, group);
   await refresh();
+  await settle(objects.filter(o => !before.has(o.id)).map(o => o.id));
   view.frame();
 }
 
@@ -1002,12 +1086,18 @@ const need = (n = 1) => {
 const each = async (fn) => { for (const id of [...selected]) await fn(objects.find(o => o.id === id)); };
 const after = async promise => { await promise; await refresh(); };
 
+async function history(name) {
+  try { await invoke('op', { name, args: {} }); } catch { return toast(t(name === 'undo' ? 'noUndo' : 'noRedo')); }
+  await refresh();
+  if (sliced) { sliced = null; view.toolpaths(null); if (tab === 'slice') renderResult(); }
+}
+
 const ACTIONS = {
   ...TOOLS,
-  level: v => { level = v; store.set('level', v); for (const k of ['section', 'overhang', 'wireframe', 'explode']) if (!atLeast('pro') && toggles[k]) toggle(k); if (!atLeast('medium') && toggles.measure) toggle('measure'); renderAll(); $$('aside.left .tile').forEach((el, i) => Motion.enter(el, { delay: Math.min(i, 8) * 30 })); },
+  level: v => { level = v; store.set('level', v); if (tab === 'settings') return renderSettings(); for (const k of ['section', 'overhang', 'wireframe', 'explode']) if (!atLeast('pro') && toggles[k]) toggle(k); if (!atLeast('medium') && toggles.measure) toggle('measure'); renderAll(); $$('aside.left .tile').forEach((el, i) => Motion.enter(el, { delay: Math.min(i, 8) * 30 })); },
   catalog, shape: addShape, hardware: addHardware, template: addTemplate, nametags: nameTags,
   pick: (v, el, e) => { const id = +v; select(e.shiftKey ? (selected.includes(id) ? selected.filter(x => x !== id) : [...selected, id]) : [id]); },
-  undo: () => after(op('undo')), redo: () => after(op('redo')),
+  undo: () => history('undo'), redo: () => history('redo'),
   delete: () => need() && after(each(o => op('delete', { id: o.id }))),
   duplicate: () => need() && after((async () => { const ids = []; await each(async o => ids.push((await op('duplicate', { id: o.id })).id)); selected = ids; })()),
   drop: () => need() && after(op('drop', { ids: selected })),
@@ -1060,6 +1150,17 @@ const ACTIONS = {
   export: () => exportFile(['3mf', 'stl', 'm2p'], 'model.3mf'),
   commands: () => palette(),
   preset: v => { Object.assign(slicer, PRESETS[v]); saveSlicer(); renderSliceSettings(); toast(t(v)); },
+  preview: v => { byType = v === '1'; view.toolpaths(sliced, byType); renderResult(); },
+  section: openSection,
+  accent: v => { localStorage.setItem('accent', v); applyPrefs(); view.theme(); view.select(selected); $$('.swatch').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === v)); },
+  lang: v => { localStorage.setItem('lang', v); sessionStorage.setItem('tab', 'settings'); sessionStorage.setItem('section', section); shellRestart(); },
+  releases: () => openUrl('https://github.com/Emre1001/Model2Print/releases'),
+  'reset-prefs': async () => {
+    if (!await ask(t('resetAsk'), [], t('reset'))) return;
+    RESET_KEYS.forEach(k => localStorage.removeItem(k));
+    sessionStorage.setItem('tab', 'settings');
+    shellRestart();
+  },
   slice: runSlice, print: printNow, compare, play: playLayers,
   gcode: () => exportFile(['gcode'], 'model.gcode'),
   usb,
@@ -1156,7 +1257,9 @@ function wire() {
   document.addEventListener('change', e => {
     const el = e.target;
     if (el.id === 'snap') { store.set('snap', +el.value); view.setSnap(+el.value); }
-    if (el.id === 'lang') { localStorage.setItem('lang', el.value); shellRestart(); }
+    if (el.dataset.pref === 'snap') { store.set('snap', +el.value); view.setSnap(+el.value); }
+    if (el.dataset.pref === 'calm' || el.dataset.pref === 'zoomdir') { localStorage.setItem(el.dataset.pref, el.checked ? '1' : ''); applyPrefs(); }
+    if (el.dataset.pref === 'dims') { localStorage.setItem('dims', el.checked ? '' : 'off'); view.select(selected); }
     if (el.id === 'token') store.set('tvToken', el.value.trim());
     if (el.dataset.set) {
       slicer[el.dataset.set] = el.type === 'checkbox' ? el.checked : el.type === 'number' || el.type === 'range' ? +el.value : el.value;
@@ -1190,9 +1293,15 @@ function wire() {
     if (el.dataset.set === 'infill') $('#infill-label').textContent = el.value + ' %';
     if (el.id === 'q') store.set('q', el.value);
   });
-  document.addEventListener('contextmenu', e => {
-    if (e.target.tagName === 'CANVAS') { e.preventDefault(); radialMenu(e.clientX, e.clientY); }
-  });
+  // The menu opens on a right click only. Dragging with the right button moves the view.
+  let rightDown = null;
+  document.addEventListener('contextmenu', e => { if (e.target.tagName === 'CANVAS') e.preventDefault(); });
+  document.addEventListener('pointerdown', e => { rightDown = e.button === 2 && e.target.tagName === 'CANVAS' ? { x: e.clientX, y: e.clientY, moved: false } : null; }, true);
+  document.addEventListener('pointermove', e => { if (rightDown && Math.hypot(e.clientX - rightDown.x, e.clientY - rightDown.y) > 5) rightDown.moved = true; }, true);
+  document.addEventListener('pointerup', e => {
+    if (e.button === 2 && rightDown && !rightDown.moved) radialMenu(e.clientX, e.clientY);
+    rightDown = null;
+  }, true);
   document.addEventListener('keydown', e => {
     const typing = /INPUT|TEXTAREA|SELECT/.test(e.target.tagName);
     const mod = e.ctrlKey || e.metaKey;
@@ -1200,11 +1309,16 @@ function wire() {
     if (mod && key === 'k') { e.preventDefault(); return palette(); }
     if (e.key === 'Enter' && e.target.id === 'q') return search();
     if (e.key === 'Escape') $('.menu')?.remove();
+    // Undo works even while a field has the focus, unless there is half-typed text to take back there.
+    const editing = e.target.tagName === 'TEXTAREA' || (/^(text|number|search|password)$/.test(e.target.type) && e.target.value !== e.target.defaultValue);
+    if (mod && (key === 'z' || key === 'y') && !$('dialog[open]') && !editing && (tab === 'design' || tab === 'slice') && innerWidth > 760) {
+      e.preventDefault();
+      if (typing) e.target.blur();
+      return history(key === 'y' || e.shiftKey ? 'redo' : 'undo');
+    }
     if (typing || $('dialog[open]')) return;
     if (mod && key === 's') { e.preventDefault(); return exportFile(['m2p'], 'project.m2p'); }
     if (tab !== 'design' || innerWidth <= 760) return;
-    if (mod && key === 'z') return ACTIONS[e.shiftKey ? 'redo' : 'undo']();
-    if (mod && key === 'y') return ACTIONS.redo();
     if (mod && key === 'd') { e.preventDefault(); return ACTIONS.duplicate(); }
     if (mod && key === 'c') { clipboard = [...selected]; return; }
     if (mod && key === 'v') { selected = clipboard.filter(id => objects.some(o => o.id === id)); return selected.length && ACTIONS.duplicate(); }
@@ -1223,18 +1337,24 @@ function wire() {
       after(each(o => op('update', { id: o.id, position: [o.position[0] + nudge[0] * step, o.position[1] + nudge[1] * step, o.position[2]] })));
     }
   });
-  addEventListener('resize', () => $$('nav, .seg').forEach(indicator));
+  addEventListener('resize', () => $$('header nav, .seg').forEach(indicator));
 }
 
 function shellRestart() {
   location.reload();
 }
 
+applyPrefs();
 shell();
 wire();
 view.setSnap(store.get('snap', 1));
 renderAll();
-indicator($('nav'));
+indicator($('header nav'));
+if (sessionStorage.getItem('tab')) {
+  section = sessionStorage.getItem('section') || 'look';
+  setTab(sessionStorage.getItem('tab'));
+  sessionStorage.clear();
+}
 refresh().then(() => view.frame());
 listen('scene', e => refresh(e.payload));
 $$('header, aside, .bar').forEach((el, i) => Motion.enter(el, { from: i ? 'bottom' : 'top', delay: i * 50 }));

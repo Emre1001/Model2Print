@@ -369,6 +369,9 @@ pub struct Doc {
     pub scene: Scene,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
+    /// Set before `apply`: changes that carry the same step are undone together.
+    pub step: Option<u64>,
+    last_step: Option<u64>,
 }
 
 fn id_of(args: &Value) -> Result<u32, String> {
@@ -406,7 +409,14 @@ fn patch(base: &Object, args: &Value) -> Result<Object, String> {
 }
 
 impl Doc {
-    fn commit(&mut self, next: Scene) {
+    fn commit(&mut self, next: Scene, step: Option<u64>) {
+        let same = step.is_some() && step == self.last_step && !self.undo.is_empty();
+        self.last_step = step;
+        if same {
+            self.scene = next;
+            self.redo.clear();
+            return;
+        }
         self.undo.push(std::mem::replace(&mut self.scene, next));
         // Imported meshes are large, so the history is also limited by triangles.
         let weight = |s: &Scene| s.objects.iter().map(|o| o.mesh.t.len()).sum::<usize>();
@@ -419,6 +429,7 @@ impl Doc {
 
     /// Returns a short result describing what changed.
     pub fn apply(&mut self, op: &str, args: &Value) -> Result<Value, String> {
+        let step = self.step.take();
         let mut s = self.scene.clone();
         let result = match op {
             "add" => {
@@ -628,17 +639,19 @@ impl Doc {
             }
             "undo" => {
                 let prev = self.undo.pop().ok_or("nothing to undo")?;
+                self.last_step = None;
                 self.redo.push(std::mem::replace(&mut self.scene, prev));
                 return Ok(json!({ "undone": true }));
             }
             "redo" => {
                 let next = self.redo.pop().ok_or("nothing to redo")?;
+                self.last_step = None;
                 self.undo.push(std::mem::replace(&mut self.scene, next));
                 return Ok(json!({ "redone": true }));
             }
             _ => return Err(format!("unknown operation '{op}'")),
         };
-        self.commit(s);
+        self.commit(s, step);
         Ok(result)
     }
 }

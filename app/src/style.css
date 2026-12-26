@@ -178,3 +178,62 @@ dialog.detail p { overflow-wrap: anywhere; margin-bottom: 8px; }
 #q + .btn, .drillbar label { white-space: nowrap; flex: none; }
 .libtabs { max-width: 360px; margin-bottom: 14px; }
 [data-pane][hidden] { display: none; }
+.legend { gap: 4px 12px; margin: 8px 0; font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.dot.kind0 { background: #f08a3c; } .dot.kind1 { background: #d9534f; } .dot.kind2 { background: #a65a2e; } .dot.kind3 { background: #3f9b6e; } .dot.kind4 { background: #3f86b8; }
+
+/* Accent colours */
+:root[data-accent="blue"] { --accent: #6ea8fe; --accent-contrast: #081b3a; }
+:root[data-theme="light"][data-accent="blue"] { --accent: #2563b8; --accent-contrast: #fff; }
+:root[data-accent="violet"] { --accent: #a99bf5; --accent-contrast: #191040; }
+:root[data-theme="light"][data-accent="violet"] { --accent: #5b47b8; --accent-contrast: #fff; }
+:root[data-accent="orange"] { --accent: #f0a35e; --accent-contrast: #301703; }
+:root[data-theme="light"][data-accent="orange"] { --accent: #a85410; --accent-contrast: #fff; }
+:root[data-accent="green"] { --accent: #7ccb7a; --accent-contrast: #0a230a; }
+:root[data-theme="light"][data-accent="green"] { --accent: #2f7a32; --accent-contrast: #fff; }
+:root[data-accent="rose"] { --accent: #f08ba8; --accent-contrast: #35091a; }
+:root[data-theme="light"][data-accent="rose"] { --accent: #b02f5c; --accent-contrast: #fff; }
+.s-teal { --sw: #3fb3a5; } .s-blue { --sw: #6ea8fe; } .s-violet { --sw: #a99bf5; } .s-orange { --sw: #f0a35e; } .s-green { --sw: #7ccb7a; } .s-rose { --sw: #f08ba8; }
+
+.calm *, .calm *::before, .calm *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+
+/* Settings */
+.settings { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 28px; align-items: start; }
+.sections { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; }
+.sections button { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 8px 12px; border: 0; border-radius: 10px; background: none; color: var(--text-muted); font: inherit; font-weight: 600; text-align: start; cursor: pointer; transition: background-color .2s, color .2s, translate .5s var(--spring); }
+.sections button:hover { color: var(--text); translate: 2px 0; }
+.sections button[aria-selected="true"] { background: var(--inset); color: var(--accent); }
+.prefs { min-width: 0; }
+.prefs h1 { font-size: 24px; letter-spacing: -.02em; margin-bottom: 12px; }
+.pref { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 240px); gap: 20px; align-items: center; padding: 16px 0; border-bottom: 1px solid var(--border); }
+.pref:last-child { border-bottom: 0; }
+.pref.wide { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.pref p { margin-top: 2px; max-width: 58ch; }
+.pref .control { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; min-width: 0; }
+.pref.wide .control { align-items: stretch; }
+.pref.wide .control > .btn { align-self: flex-start; }
+.pref .seg { max-width: 440px; }
+.switch.solo { margin: 0; }
+.swatches { display: flex; flex-wrap: wrap; gap: 12px; padding: 2px; }
+.swatch { width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--sw); color: #101416; display: grid; place-items: center; cursor: pointer; transition: scale .5s var(--spring), box-shadow .2s; }
+.swatch:hover { scale: 1.1; }
+.swatch svg { opacity: 0; scale: .4; transition: opacity .2s, scale .5s var(--spring); }
+.swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--sw); }
+.swatch[aria-pressed="true"] svg { opacity: 1; scale: 1; }
+.keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 6px 24px; }
+.keys div { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.keys dt { width: 118px; flex: none; }
+.keys dd { color: var(--text-muted); }
+kbd { font: 12px "Cascadia Mono", Consolas, monospace; background: var(--inset); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 6px; padding: 2px 7px; }
+@media (max-width: 760px) {
+  .settings { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .sections { flex-direction: row; overflow-x: auto; position: static; }
+  .sections button { flex: none; }
+  .pref { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .pref .control { align-items: stretch; }
+  .pref .switch.solo { justify-content: flex-start; }
+}
+/* The section list is a <nav>, but not the tab bar in the header. */
+.sections { align-items: stretch; margin: 0; padding: 6px; }
+.sections button { justify-content: flex-start; }
+.keys dt { width: 130px; white-space: nowrap; }

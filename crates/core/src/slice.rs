@@ -98,8 +98,9 @@ pub struct Material {
 #[derive(Serialize)]
 pub struct Sliced {
     pub gcode: String,
-    /// Per layer: (kind, polyline in mm). Kinds: 0 wall, 1 skin, 2 infill, 3 support, 4 brim.
-    pub layers: Vec<Vec<(u8, Vec<[f32; 2]>)>>,
+    /// Per layer: (kind, colour, polyline in mm). Kinds: 0 wall, 1 skin, 2 infill, 3 support, 4 brim.
+    /// `colour` is an index into `material.colors`.
+    pub layers: Vec<Vec<(u8, u8, Vec<[f32; 2]>)>>,
     pub minutes: f64,
     pub material: Material,
     pub layer: f64,
@@ -419,6 +420,48 @@ fn normal_support(areas: &[Paths64], over: &[Paths64]) -> Vec<Paths64> {
 struct Branch {
     p: [f64; 2],
     length: f64,
+    /// How many tips have joined into this branch.
+    tips: f64,
+}
+
+/// Widest stretch a layer may bridge between two support tips.
+const TIP_SPACING: f64 = 5.0;
+
+/// Contact points under an overhang: along its outline, then a coarse grid inside.
+fn tip_points(area: &Paths64) -> Vec<[f64; 2]> {
+    let mut out = vec![];
+    for path in area {
+        let mut walked = TIP_SPACING;
+        for i in 0..path.len() {
+            let (a, b) = (mm(&path[i]), mm(&path[(i + 1) % path.len()]));
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            while walked <= len {
+                let t = walked / len.max(1e-9);
+                out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                walked += TIP_SPACING;
+            }
+            walked -= len;
+        }
+        // Even a tiny island gets one tip.
+        if let Some(first) = path.first() {
+            out.push(mm(first));
+        }
+    }
+    let border = edges(area);
+    if let Some((lo, hi)) = extent(area) {
+        let mut y = (lo[1] / TIP_SPACING).ceil() * TIP_SPACING;
+        while y <= hi[1] {
+            let mut x = (lo[0] / TIP_SPACING).ceil() * TIP_SPACING;
+            while x <= hi[0] {
+                if inside(&border, [x, y]) {
+                    out.push([x, y]);
+                }
+                x += TIP_SPACING;
+            }
+            y += TIP_SPACING;
+        }
+    }
+    out
 }
 
 fn circle(p: [f64; 2], r: f64) -> Path64 {
@@ -437,30 +480,18 @@ fn tree_support(areas: &[Paths64], over: &[Paths64], layer: f64) -> Vec<Paths64>
     let mut branches: Vec<Branch> = vec![];
     let step = layer; // 45 degrees
     for i in (0..n.saturating_sub(2)).rev() {
-        // New tips on a grid under this overhang.
+        // New tips under this overhang, only where no branch is close already.
         if !over[i + 2].is_empty() {
-            let grown = offset(&over[i + 2], 0.6);
-            let border = edges(&grown);
-            if let Some((lo, hi)) = extent(&grown) {
-                let spacing = 3.0;
-                let mut y = (lo[1] / spacing).ceil() * spacing;
-                while y <= hi[1] {
-                    let mut x = (lo[0] / spacing).ceil() * spacing;
-                    while x <= hi[0] {
-                        let p = [x, y];
-                        if inside(&border, p) && branches.iter().all(|b| (b.p[0] - x).hypot(b.p[1] - y) > 2.0) && branches.len() < 1500 {
-                            branches.push(Branch { p, length: 0.0 });
-                        }
-                        x += spacing;
-                    }
-                    y += spacing;
+            for p in tip_points(&over[i + 2]) {
+                if branches.len() < 1500 && branches.iter().all(|b| (b.p[0] - p[0]).hypot(b.p[1] - p[1]) > TIP_SPACING * 0.8) {
+                    branches.push(Branch { p, length: 0.0, tips: 1.0 });
                 }
             }
         }
         if branches.is_empty() {
             continue;
         }
-        let radius = |b: &Branch| (0.8 + b.length * 0.07).min(4.0);
+        let radius = |b: &Branch| (0.55 + b.length * 0.012 + (b.tips - 1.0).sqrt() * 0.22).min(2.4);
         // Walk towards the closest neighbour so trunks join.
         let goals: Vec<Option<[f64; 2]>> = branches
             .iter()
@@ -471,7 +502,7 @@ fn tree_support(areas: &[Paths64], over: &[Paths64], layer: f64) -> Vec<Paths64>
                     .enumerate()
                     .filter(|(j, _)| *j != k)
                     .map(|(_, b)| ((a.p[0] - b.p[0]).hypot(a.p[1] - b.p[1]), b.p))
-                    .filter(|(d, _)| *d < 25.0)
+                    .filter(|(d, _)| *d < 40.0)
                     .min_by(|x, y| x.0.total_cmp(&y.0))
                     .map(|x| x.1)
             })
@@ -509,14 +540,34 @@ fn tree_support(areas: &[Paths64], over: &[Paths64], layer: f64) -> Vec<Paths64>
         // Merge branches that touch.
         let mut kept: Vec<Branch> = vec![];
         for b in branches.drain(..) {
-            match kept.iter_mut().find(|k| (k.p[0] - b.p[0]).hypot(k.p[1] - b.p[1]) < 1.2) {
-                Some(k) => k.length = k.length.max(b.length),
+            match kept.iter_mut().find(|k| (k.p[0] - b.p[0]).hypot(k.p[1] - b.p[1]) < 1.6) {
+                Some(k) => {
+                    k.length = k.length.max(b.length);
+                    k.tips += b.tips;
+                }
                 None => kept.push(b),
             }
         }
         branches = kept;
         let discs: Paths64 = branches.iter().map(|b| circle(b.p, radius(b))).collect();
         out[i] = difference_64(&union_subjects_64(&discs, FillRule::NonZero), &offset(&areas[i], 0.4), FillRule::NonZero);
+    }
+    out
+}
+
+type Edges = Vec<([f64; 2], [f64; 2])>;
+
+/// Cuts a path where the filament changes, so every piece has one colour.
+fn by_colour(line: &[[f64; 2]], regions: &[Edges]) -> Vec<(u8, Line)> {
+    let mut out: Vec<(u8, Line)> = vec![];
+    let mut current = 0;
+    for w in line.windows(2) {
+        let middle = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+        current = regions.iter().position(|r| inside(r, middle)).unwrap_or(current);
+        match out.last_mut() {
+            Some((c, piece)) if *c == current as u8 => piece.push(w[1]),
+            _ => out.push((current as u8, vec![w[0], w[1]])),
+        }
     }
     out
 }
@@ -606,6 +657,12 @@ pub fn slice(mesh: &Mesh, bodies: &[(String, Mesh)], s: &Settings) -> Result<Sli
         n = s.nozzle_temp,
         q = if s.quiet { "M204 S500 ; quiet: low acceleration\n" } else { "" }
     );
+    let mut names: Vec<String> = vec![];
+    for (c, _) in bodies {
+        if !names.contains(c) {
+            names.push(c.clone());
+        }
+    }
     let mut layers = vec![];
     let mut infill_volume = vec![0.0; count];
     for i in 0..count {
@@ -663,7 +720,25 @@ pub fn slice(mesh: &Mesh, bodies: &[(String, Mesh)], s: &Settings) -> Result<Sli
             let bucket = match kind { 3 => 1, 4 => 2, _ => 0 };
             w.path(p, *sp, bucket);
         }
-        layers.push(paths.into_iter().map(|(k, p, _)| (k, p.iter().map(|q| [q[0] as f32, q[1] as f32]).collect())).collect());
+        let regions: Vec<Edges> = if names.len() > 1 {
+            names
+                .iter()
+                .map(|n| bodies.iter().filter(|b| &b.0 == n).flat_map(|b| edges(&section(&b.1, height(i), off))).collect())
+                .collect()
+        } else {
+            vec![]
+        };
+        let small = |p: &[[f64; 2]]| p.iter().map(|q| [q[0] as f32, q[1] as f32]).collect::<Vec<_>>();
+        let mut shown = vec![];
+        for (kind, p, _) in &paths {
+            // Support and brim come from the filament that is loaded anyway.
+            if regions.is_empty() || *kind > 2 {
+                shown.push((*kind, 0u8, small(p)));
+            } else {
+                shown.extend(by_colour(p, &regions).into_iter().map(|(c, piece)| (*kind, c, small(&piece))));
+            }
+        }
+        layers.push(shown);
     }
     let lift = (count as f64 * s.layer + 10.0).min(s.bed[2]);
     let _ = write!(w.g, "G1 E-2 F2100\nG0 Z{lift:.2} F900\nM104 S0\nM140 S0\nM107\nM84\n");
@@ -672,12 +747,6 @@ pub fn slice(mesh: &Mesh, bodies: &[(String, Mesh)], s: &Settings) -> Result<Sli
     let [part, support, adhesion] = w.used.map(|(t, e)| used(t, e));
 
     // Colour changes: every extra colour in a layer needs one swap.
-    let mut names: Vec<String> = vec![];
-    for (c, _) in bodies {
-        if !names.contains(c) {
-            names.push(c.clone());
-        }
-    }
     let mut share = vec![0.0; names.len()];
     let (mut changes, mut purge_volume, mut recycled) = (0usize, 0.0, 0.0);
     if names.len() > 1 {
