@@ -1,0 +1,23 @@
+[package]
+name = "model2print"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+m2p-core = { path = "../crates/core" }
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", features = ["json"] }
+rumqttc = { version = "0.24", features = ["use-rustls"] }
+rustls = { version = "0.22" }
+sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
+getrandom = "0.2"
+base64 = "0.22"
